@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <tlhelp32.h>
 #include <string>
 #include <vector>
@@ -15,6 +15,8 @@ struct Config {
     std::wstring shutdownKeyText = L"NUMPAD9";
     int recommendClickX = 40;
     int recommendClickY = 160;
+    int clickDelayMs = 3000;      // 启动后等待多少毫秒再点击「推荐」
+    int fullscreenDelayMs = 8000; // 点击「推荐」后再等待多少毫秒按 H
 };
 
 static Config g_cfg;
@@ -107,19 +109,22 @@ static bool loadConfig(Config& cfg) {
                 if (p == std::wstring::npos) break;
                 start = p + 1;
             }
-        }
-        else if (key == L"shutdownKey") {
+        } else if (key == L"shutdownKey") {
             cfg.shutdownKeyText = val;
             cfg.shutdownVk = parseVk(val);
-        }
-        else if (key == L"recommendClickX") cfg.recommendClickX = _wtoi(val.c_str());
+        } else if (key == L"recommendClickX") cfg.recommendClickX = _wtoi(val.c_str());
         else if (key == L"recommendClickY") cfg.recommendClickY = _wtoi(val.c_str());
+        else if (key == L"clickDelayMs") cfg.clickDelayMs = _wtoi(val.c_str());
+        else if (key == L"fullscreenDelayMs") cfg.fullscreenDelayMs = _wtoi(val.c_str());
     }
 
-    // 如果配置里没有写 channels，默认使用精选页
     if (cfg.channels.empty()) {
         cfg.channels.push_back(L"https://www.douyin.com/jingxuan");
     }
+
+    // 防止配置成负数或过小
+    if (cfg.clickDelayMs < 500) cfg.clickDelayMs = 500;
+    if (cfg.fullscreenDelayMs < 500) cfg.fullscreenDelayMs = 500;
 
     return !cfg.chromePath.empty() && !cfg.userDataDir.empty();
 }
@@ -190,7 +195,6 @@ static bool bringToFront(HWND hwnd) {
     return true;
 }
 
-// 模拟鼠标点击
 static void simulateClick(int x, int y) {
     int screenW = GetSystemMetrics(SM_CXSCREEN);
     int screenH = GetSystemMetrics(SM_CYSCREEN);
@@ -214,7 +218,6 @@ static void simulateClick(int x, int y) {
     SendInput(3, inputs, sizeof(INPUT));
 }
 
-// 模拟按键
 static void simulateKey(WORD vk) {
     INPUT inputs[2] = {};
     inputs[0].type = INPUT_KEYBOARD;
@@ -225,12 +228,11 @@ static void simulateKey(WORD vk) {
     SendInput(2, inputs, sizeof(INPUT));
 }
 
-// 点击「推荐」并在 8 秒后按 H
 static void autoClickRecommendAndFullscreen() {
-    Sleep(3000);                          // 等待页面加载
+    Sleep(g_cfg.clickDelayMs);                          // 可配置：等待页面加载后再点击
     simulateClick(g_cfg.recommendClickX, g_cfg.recommendClickY);
-    Sleep(8000);                          // 点击后等待 8 秒
-    simulateKey('H');                     // 按 H 全屏
+    Sleep(g_cfg.fullscreenDelayMs);                     // 可配置：点击后再等待多久按 H
+    simulateKey('H');
 }
 
 static bool launchChrome(const std::wstring& url, DWORD& outPid, HWND& outHwnd) {
@@ -259,7 +261,6 @@ static bool launchChrome(const std::wstring& url, DWORD& outPid, HWND& outHwnd) 
 }
 
 static bool startPageWithRetry(int retry = 2) {
-    // 固定打开精选页
     const std::wstring url = L"https://www.douyin.com/jingxuan";
 
     for (int i = 0; i <= retry; ++i) {
@@ -299,12 +300,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
         return 1;
     }
 
-    // 启动时打开页面并执行点击+全屏
     if (!startPageWithRetry(2)) {
         MessageBoxW(nullptr, L"启动 Chrome 失败。", L"Douyin Kiosk", MB_ICONERROR);
     }
 
-    // 只注册左右键和关机键
     RegisterHotKey(nullptr, 1, MOD_NOREPEAT, VK_LEFT);
     RegisterHotKey(nullptr, 2, MOD_NOREPEAT, VK_RIGHT);
     RegisterHotKey(nullptr, 3, MOD_NOREPEAT, g_cfg.shutdownVk);
@@ -313,11 +312,11 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_HOTKEY) {
             switch (msg.wParam) {
-            case 1: // 左键
-            case 2: // 右键
+            case 1:
+            case 2:
                 startPageWithRetry(2);
                 break;
-            case 3: // 关机
+            case 3:
                 doShutdown();
                 break;
             default:
