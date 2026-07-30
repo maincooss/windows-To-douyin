@@ -5,5 +5,9 @@ channels=https://www.douyin.com/jingxuan
 shutdownKey=NUMPAD9
 
 # 推荐按钮点击坐标（屏幕绝对像素）
-recommendClickX=84
-recommendClickY=124
+recommendClickX=80
+recommendClickY=120
+
+# 时间配置（单位：毫秒）
+clickDelayMs=23000          # 启动后等待多少毫秒再点击「推荐」
+fullscreenDelayMs=18000     # 点击「推荐」后再等待多少毫秒按 H 键
