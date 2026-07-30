@@ -1,0 +1,9 @@
+# 配置文件（UTF-8）
+chromePath=C:\Program Files\Google\Chrome\Application\chrome.exe
+userDataDir=C:\chrome_kiosk_douyin
+channels=https://www.douyin.com/jingxuan
+shutdownKey=NUMPAD9
+
+# 推荐按钮点击坐标（屏幕绝对像素）
+recommendClickX=84
+recommendClickY=124
