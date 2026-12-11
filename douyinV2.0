@@ -1,0 +1,436 @@
+#define NOMINMAX
+#include <windows.h>
+#include <tlhelp32.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <cwctype>
+
+struct Config {
+    std::wstring chromePath;
+    std::wstring userDataDir;
+    std::vector<std::wstring> channels;
+    UINT shutdownVk = VK_NUMPAD9;
+    std::wstring shutdownKeyText = L"NUMPAD9";
+    int clickCount = 1;
+    std::vector<std::pair<int, int>> clickPoints;
+    int startupDelayMs = 3000;
+    int clickIntervalMs = 300;
+    bool moveMouseAfterClick = true;
+    bool hasCustomParkPos = false;
+    int parkMouseX = 0;
+    int parkMouseY = 0;
+};
+
+static Config g_cfg;
+
+static std::wstring trim(const std::wstring& s) {
+    const wchar_t* ws = L" \t\r\n";
+    const size_t b = s.find_first_not_of(ws);
+    if (b == std::wstring::npos) return L"";
+    const size_t e = s.find_last_not_of(ws);
+    return s.substr(b, e - b + 1);
+}
+
+static std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+static std::wstring upper(const std::wstring& in) {
+    std::wstring out = in;
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towupper(ch));
+        });
+    return out;
+}
+
+static bool parseBool(const std::wstring& val, bool defaultVal) {
+    std::wstring v = upper(trim(val));
+    if (v == L"1" || v == L"TRUE" || v == L"YES" || v == L"ON") return true;
+    if (v == L"0" || v == L"FALSE" || v == L"NO" || v == L"OFF") return false;
+    return defaultVal;
+}
+
+static UINT parseVk(const std::wstring& key) {
+    std::wstring k = upper(trim(key));
+    if (k.empty()) return VK_NUMPAD9;
+
+    if (k.size() == 1) {
+        if (k[0] >= L'A' && k[0] <= L'Z') return static_cast<UINT>(k[0]);
+        if (k[0] >= L'0' && k[0] <= L'9') return static_cast<UINT>(k[0]);
+    }
+
+    if (k.rfind(L"NUMPAD", 0) == 0 && k.size() == 7 && k[6] >= L'0' && k[6] <= L'9') {
+        return VK_NUMPAD0 + static_cast<UINT>(k[6] - L'0');
+    }
+    if (k.size() >= 2 && k[0] == L'F') {
+        int f = _wtoi(k.substr(1).c_str());
+        if (f >= 1 && f <= 12) return VK_F1 + static_cast<UINT>(f - 1);
+    }
+
+    static const std::unordered_map<std::wstring, UINT> table = {
+        { L"ESC", VK_ESCAPE },{ L"ENTER", VK_RETURN },{ L"SPACE", VK_SPACE },
+        { L"LEFT", VK_LEFT },{ L"RIGHT", VK_RIGHT },{ L"UP", VK_UP },{ L"DOWN", VK_DOWN },
+        { L"TAB", VK_TAB },{ L"BACKSPACE", VK_BACK },{ L"DELETE", VK_DELETE },
+        { L"HOME", VK_HOME },{ L"END", VK_END },{ L"PGUP", VK_PRIOR },{ L"PGDN", VK_NEXT },
+        { L"INS", VK_INSERT }
+    };
+    auto it = table.find(k);
+    if (it != table.end()) return it->second;
+
+    if (!k.empty() && std::all_of(k.begin(), k.end(), [](wchar_t ch) { return std::iswdigit(ch) != 0; })) {
+        int v = _wtoi(k.c_str());
+        if (v >= 0 && v <= 255) return static_cast<UINT>(v);
+    }
+
+    return VK_NUMPAD9;
+}
+
+static bool loadConfig(Config& cfg) {
+    std::ifstream in("config.txt", std::ios::binary);
+    if (!in) return false;
+
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.erase(0, 3);
+    }
+
+    std::unordered_map<int, int> xMap;
+    std::unordered_map<int, int> yMap;
+
+    std::istringstream ss(content);
+    std::string line;
+    while (std::getline(ss, line)) {
+        std::wstring wline = trim(utf8ToWide(line));
+        if (wline.empty() || wline[0] == L'#') continue;
+        auto pos = wline.find(L'=');
+        if (pos == std::wstring::npos) continue;
+        std::wstring key = trim(wline.substr(0, pos));
+        std::wstring val = trim(wline.substr(pos + 1));
+
+        if (key == L"chromePath") {
+            cfg.chromePath = val;
+        }
+        else if (key == L"userDataDir") {
+            cfg.userDataDir = val;
+        }
+        else if (key == L"channels") {
+            cfg.channels.clear();
+            size_t start = 0;
+            while (start <= val.size()) {
+                size_t p = val.find(L'|', start);
+                std::wstring u = trim(val.substr(start, p == std::wstring::npos ? std::wstring::npos : p - start));
+                if (!u.empty()) cfg.channels.push_back(u);
+                if (p == std::wstring::npos) break;
+                start = p + 1;
+            }
+        }
+        else if (key == L"shutdownKey") {
+            cfg.shutdownKeyText = val;
+            cfg.shutdownVk = parseVk(val);
+        }
+        else if (key == L"number") {
+            cfg.clickCount = _wtoi(val.c_str());
+        }
+        else if (key == L"startupDelayMs") {
+            cfg.startupDelayMs = _wtoi(val.c_str());
+        }
+        else if (key == L"clickIntervalMs") {
+            cfg.clickIntervalMs = _wtoi(val.c_str());
+        }
+        else if (key == L"moveMouseAfterClick") {
+            cfg.moveMouseAfterClick = parseBool(val, true);
+        }
+        else if (key == L"parkMouseX") {
+            cfg.parkMouseX = _wtoi(val.c_str());
+            cfg.hasCustomParkPos = true;
+        }
+        else if (key == L"parkMouseY") {
+            cfg.parkMouseY = _wtoi(val.c_str());
+            cfg.hasCustomParkPos = true;
+        }
+        else if (key.rfind(L"recommendClickX", 0) == 0) {
+            std::wstring idxStr = key.substr(15);
+            int idx = idxStr.empty() ? 0 : _wtoi(idxStr.c_str());
+            if (idx >= 1) xMap[idx] = _wtoi(val.c_str());
+        }
+        else if (key.rfind(L"recommendClickY", 0) == 0) {
+            std::wstring idxStr = key.substr(15);
+            int idx = idxStr.empty() ? 0 : _wtoi(idxStr.c_str());
+            if (idx >= 1) yMap[idx] = _wtoi(val.c_str());
+        }
+    }
+
+    if (cfg.channels.empty()) {
+        cfg.channels.push_back(L"https://www.douyin.com/jingxuan");
+    }
+
+    if (cfg.clickCount < 1) cfg.clickCount = 1;
+    if (cfg.startupDelayMs < 0) cfg.startupDelayMs = 0;
+    if (cfg.clickIntervalMs < 0) cfg.clickIntervalMs = 0;
+
+    cfg.clickPoints.clear();
+    cfg.clickPoints.reserve(static_cast<size_t>(cfg.clickCount));
+    for (int i = 1; i <= cfg.clickCount; ++i) {
+        int x = 0, y = 0;
+        auto itx = xMap.find(i);
+        auto ity = yMap.find(i);
+        if (itx != xMap.end()) x = itx->second;
+        if (ity != yMap.end()) y = ity->second;
+        cfg.clickPoints.emplace_back(x, y);
+    }
+
+    return !cfg.chromePath.empty() && !cfg.userDataDir.empty();
+}
+
+static std::vector<DWORD> listChromePids() {
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"CHROME.EXE") == 0) {
+                pids.push_back(pe.th32ProcessID);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+static void killAllChrome() {
+    for (DWORD pid : listChromePids()) {
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (hp) {
+            TerminateProcess(hp, 0);
+            WaitForSingleObject(hp, 1000);
+            CloseHandle(hp);
+        }
+    }
+}
+
+static bool waitChromeGone(DWORD timeoutMs) {
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < timeoutMs) {
+        if (listChromePids().empty()) return true;
+        Sleep(100);
+    }
+    return listChromePids().empty();
+}
+
+struct WinFindCtx {
+    DWORD pid;
+    HWND hwnd;
+};
+
+static BOOL CALLBACK enumWinForPid(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<WinFindCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == ctx->pid && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+        ctx->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND findMainWindowForPid(DWORD pid) {
+    WinFindCtx ctx{ pid, nullptr };
+    EnumWindows(enumWinForPid, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hwnd;
+}
+
+static void bringToFront(HWND hwnd) {
+    if (!hwnd) return;
+    ShowWindow(hwnd, SW_RESTORE);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(hwnd);
+}
+
+static void moveCursorToPixel(int x, int y) {
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    if (screenW <= 1 || screenH <= 1) return;
+
+    x = std::clamp(x, 0, screenW - 1);
+    y = std::clamp(y, 0, screenH - 1);
+
+    LONG absX = static_cast<LONG>((static_cast<long long>(x) * 65535LL) / (screenW - 1));
+    LONG absY = static_cast<LONG>((static_cast<long long>(y) * 65535LL) / (screenH - 1));
+
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = absX;
+    input.mi.dy = absY;
+    input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+static void parkMouseAway() {
+    if (!g_cfg.moveMouseAfterClick) return;
+
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    int tx = g_cfg.hasCustomParkPos ? g_cfg.parkMouseX : (screenW - 2);
+    int ty = g_cfg.hasCustomParkPos ? g_cfg.parkMouseY : (screenH - 2);
+    moveCursorToPixel(tx, ty);
+}
+
+static void simulateClick(int x, int y) {
+    moveCursorToPixel(x, y);
+
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+
+    inputs[1].type = INPUT_MOUSE;
+    inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+static void autoClickRecommend() {
+    if (g_cfg.startupDelayMs > 0) {
+        Sleep(static_cast<DWORD>(g_cfg.startupDelayMs));
+    }
+
+    for (size_t i = 0; i < g_cfg.clickPoints.size(); ++i) {
+        const auto& pt = g_cfg.clickPoints[i];
+        simulateClick(pt.first, pt.second);
+        if (i + 1 < g_cfg.clickPoints.size() && g_cfg.clickIntervalMs > 0) {
+            Sleep(static_cast<DWORD>(g_cfg.clickIntervalMs));
+        }
+    }
+
+    // 点击完成后将鼠标移走，避免停留在控件上触发悬停显示/菜单
+    parkMouseAway();
+}
+
+static bool launchChrome(const std::wstring& url, DWORD& outPid, HWND& outHwnd) {
+    std::wstring cmd = L"\"" + g_cfg.chromePath + L"\" --kiosk --user-data-dir=\"" + g_cfg.userDataDir + L"\" \"" + url + L"\"";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr,
+        buf.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_UNICODE_ENVIRONMENT,
+        nullptr,
+        nullptr,
+        &si,
+        &pi
+    );
+    if (!ok) return false;
+
+    outPid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    ULONGLONG start = GetTickCount64();
+    outHwnd = nullptr;
+    while (GetTickCount64() - start < 10000) {
+        outHwnd = findMainWindowForPid(outPid);
+        if (outHwnd) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
+static bool startPageWithRetry(int retry = 2) {
+    const std::wstring& url = g_cfg.channels.empty()
+        ? std::wstring(L"https://www.douyin.com/jingxuan")
+        : g_cfg.channels.front();
+
+    for (int i = 0; i <= retry; ++i) {
+        killAllChrome();
+        waitChromeGone(5000);
+        DWORD pid = 0;
+        HWND hwnd = nullptr;
+        if (launchChrome(url, pid, hwnd)) {
+            bringToFront(hwnd);
+            autoClickRecommend();
+            return true;
+        }
+        Sleep(400);
+    }
+    return false;
+}
+
+static void doShutdown() {
+    wchar_t cmd[] = L"shutdown /s /t 0 /f";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+int WINAPI wWinMain(
+    _In_ HINSTANCE hInstance,
+    _In_opt_ HINSTANCE hPrevInstance,
+    _In_ LPWSTR lpCmdLine,
+    _In_ int nShowCmd
+) {
+    UNREFERENCED_PARAMETER(hInstance);
+    UNREFERENCED_PARAMETER(hPrevInstance);
+    UNREFERENCED_PARAMETER(lpCmdLine);
+    UNREFERENCED_PARAMETER(nShowCmd);
+
+    if (!loadConfig(g_cfg)) {
+        MessageBoxW(nullptr, L"config.txt 配置无效或缺失。", L"Douyin Kiosk", MB_ICONERROR);
+        return 1;
+    }
+
+    if (!startPageWithRetry(2)) {
+        MessageBoxW(nullptr, L"启动 Chrome 失败。", L"Douyin Kiosk", MB_ICONERROR);
+    }
+
+    RegisterHotKey(nullptr, 1, MOD_NOREPEAT, VK_LEFT);
+    RegisterHotKey(nullptr, 2, MOD_NOREPEAT, VK_RIGHT);
+    RegisterHotKey(nullptr, 3, MOD_NOREPEAT, g_cfg.shutdownVk);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_HOTKEY) {
+            switch (msg.wParam) {
+            case 1:
+            case 2:
+                startPageWithRetry(2);
+                break;
+            case 3:
+                doShutdown();
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    UnregisterHotKey(nullptr, 1);
+    UnregisterHotKey(nullptr, 2);
+    UnregisterHotKey(nullptr, 3);
+    return 0;
+}
